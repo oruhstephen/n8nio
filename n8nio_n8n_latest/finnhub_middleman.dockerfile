@@ -8,7 +8,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir websockets datetime requests pandas numpy websocket-client finnhub-python yfinance        
 
 # Copy the actual script
-COPY n8nio_n8n_latest/main16.py .
+COPY n8nio_n8n_latest/main17.py .
 
 # Run the script permanently
-CMD ["python", "main16.py"]
+CMD ["python", "main17.py"]
