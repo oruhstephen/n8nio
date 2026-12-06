@@ -232,7 +232,7 @@ def calculate_trade_levels(
     atr_pct: float,
     live_rvol: float,
     order_flow_delta_pct: float,
-    remaining_vol_ratio: float = 1.0,
+    remaining_vol_ratio: float = 1.0,  # Retained for backward-compatible signature
     vol_progress_pct: float = 100.0
 ) -> dict | None:
     """
@@ -257,18 +257,29 @@ def calculate_trade_levels(
     else:
         eff_atr_dollars = atr_14 if atr_14 > 0.0 else (current_price * (eff_adr / 100.0))
 
-    # Compute Volume Fuel Factor anchored to live RVOL pacing to prevent afternoon decay collapse
+    # Compute Volume Fuel Factor anchored to live RVOL pacing
     vol_fuel_factor = max(0.55, min(1.65, float(np.sqrt(max(0.01, live_rvol)))))
 
-    # Volume Exhaustion Protection: clamp expansion if excessive turnover occurs with weak delta
-    is_exhaustion_churn = (vol_progress_pct >= 350.0 and order_flow_delta_pct < 20.0)
-    if is_exhaustion_churn:
+    # Volume Exhaustion Protection: clamp expansion on high churn with weak delta
+    if vol_progress_pct >= 350.0 and order_flow_delta_pct < 20.0:
         vol_fuel_factor = min(vol_fuel_factor, 0.75)
 
-    # Dynamic Headroom Ceiling scaled by Volume Fuel Factor
     max_realistic_reach = current_price * (1.0 + (eff_adr / 100.0) * (0.85 * vol_fuel_factor))
 
-    # Gate 2 Alignment Check (-0.5% to +0.4% from VWAP)
+    def finalize_tp2(raw_target: float, entry_px: float) -> float:
+        tp = adjust_for_whole_dollar(raw_target, entry_px)
+        gain_pct = ((tp - entry_px) / entry_px * 100.0) if entry_px > 0 else 0.0
+        if gain_pct < MIN_TARGET_GAIN_PCT and vol_fuel_factor >= 1.0:
+            boosted = round(entry_px * (1.0 + (MIN_TARGET_GAIN_PCT / 100.0) * 1.05), 2)
+            # Clear whole-dollar resistance walls if boosted target lands on $X.00-$X.08
+            whole = int(boosted)
+            if boosted > 2.00 and 0.0 <= round(boosted - whole, 2) <= 0.08:
+                boosted = round(whole + 0.12, 2)
+            tp = boosted
+        return tp
+
+    tp1_ratio = 0.50
+
     if signal_type == "VWAP_CONTINUATION_BOUNCE":
         if current_price > avg_price * 1.004:
             return None
@@ -280,13 +291,9 @@ def calculate_trade_levels(
         if vol_fuel_factor < 0.85:
             raw_tp2 = entry + ((raw_tp2 - entry) * 0.70)
 
-        tp2 = adjust_for_whole_dollar(raw_tp2, entry)
-        if ((tp2 - entry) / entry * 100.0) < MIN_TARGET_GAIN_PCT and vol_fuel_factor >= 1.0:
-            tp2 = round(entry * (1.0 + (MIN_TARGET_GAIN_PCT / 100.0) * 1.05), 2)
+        tp2 = finalize_tp2(raw_tp2, entry)
+        tp1_ratio = 0.55
 
-        tp1 = round(entry + 0.55 * (tp2 - entry), 2)
-
-    # Gate 1 Alignment Check (-0.5% to +0.6% from VWAP)
     elif signal_type == "VWAP_RECLAIM_CROSSOVER":
         if current_price > avg_price * 1.006:
             return None
@@ -298,11 +305,7 @@ def calculate_trade_levels(
         if vol_fuel_factor >= 1.20:
             raw_tp2 = max(raw_tp2, eff_hod * (1.0 + (eff_adr / 100.0) * 0.15))
 
-        tp2 = adjust_for_whole_dollar(raw_tp2, entry)
-        if ((tp2 - entry) / entry * 100.0) < MIN_TARGET_GAIN_PCT and vol_fuel_factor >= 1.0:
-            tp2 = round(entry * (1.0 + (MIN_TARGET_GAIN_PCT / 100.0) * 1.05), 2)
-
-        tp1 = round(entry + 0.50 * (tp2 - entry), 2)
+        tp2 = finalize_tp2(raw_tp2, entry)
 
     elif signal_type == "DEEP_PULLBACK_RECLAIM":
         entry = round(current_price, 2)
@@ -312,12 +315,7 @@ def calculate_trade_levels(
         sl = min(sl, round(entry * 0.985, 2))
 
         raw_tp2 = min(eff_hod, max_realistic_reach)
-        tp2 = adjust_for_whole_dollar(max(raw_tp2, avg_price * 1.02), entry)
-        if ((tp2 - entry) / entry * 100.0) < MIN_TARGET_GAIN_PCT and vol_fuel_factor >= 1.0:
-            tp2 = round(entry * (1.0 + (MIN_TARGET_GAIN_PCT / 100.0) * 1.05), 2)
-
-        raw_tp1 = min(max(avg_price, entry * 1.025), entry + 0.65 * (tp2 - entry))
-        tp1 = adjust_for_whole_dollar(raw_tp1, entry)
+        tp2 = finalize_tp2(max(raw_tp2, avg_price * 1.02), entry)
 
     elif signal_type == "HOD_IGNITION_BREAKOUT":
         trigger_price = max(current_price, eff_hod)
@@ -325,15 +323,9 @@ def calculate_trade_levels(
         atr_stop = entry - (eff_atr_dollars * 0.25)
         sl = round(max(entry * 0.972, min(entry * 0.985, atr_stop)), 2)
 
-        # Baseline expansion padded so that post-clipping target retains >= 6.0%
         expansion_pct = max(MIN_TARGET_GAIN_PCT + 1.2, eff_adr * (0.35 * vol_fuel_factor))
         raw_tp2 = entry * (1.0 + (expansion_pct / 100.0))
-        tp2 = adjust_for_whole_dollar(raw_tp2, entry)
-
-        if ((tp2 - entry) / entry * 100.0) < MIN_TARGET_GAIN_PCT and vol_fuel_factor >= 1.0:
-            tp2 = round(entry * (1.0 + (MIN_TARGET_GAIN_PCT / 100.0) * 1.05), 2)
-
-        tp1 = round(entry + 0.50 * (tp2 - entry), 2)
+        tp2 = finalize_tp2(raw_tp2, entry)
 
     elif signal_type == "EOD_OVERNIGHT_IGNITION":
         entry = round(current_price, 2)
@@ -343,23 +335,31 @@ def calculate_trade_levels(
 
         target_gain_pct = max(MIN_TARGET_GAIN_PCT + 1.2, eff_adr * 0.65 * vol_fuel_factor)
         raw_tp2 = entry * (1.0 + (target_gain_pct / 100.0))
-        tp2 = adjust_for_whole_dollar(raw_tp2, entry)
-        if ((tp2 - entry) / entry * 100.0) < MIN_TARGET_GAIN_PCT and vol_fuel_factor >= 1.0:
-            tp2 = round(entry * (1.0 + (MIN_TARGET_GAIN_PCT / 100.0) * 1.05), 2)
-
-        tp1 = round(entry + 0.50 * (tp2 - entry), 2)
+        tp2 = finalize_tp2(raw_tp2, entry)
 
     else:
         entry = round(current_price, 2)
         sl = round(current_price * 0.975, 2)
-        tp1 = round(current_price * 1.03, 2)
         tp2 = round(current_price * 1.06, 2)
 
-    # Sanity checks: ensure SL is below entry and TP2 is above entry
-    if sl >= entry:
-        sl = round(entry * (1.0 - (MAX_STOP_LOSS_PCT / 100.0)), 2)
+    # Enforce at least a $0.03 stop buffer so sub-$2 tickers don't stop out on 1-cent spread noise
+    if sl >= round(entry - 0.02, 2):
+        sl = round(min(entry - 0.03, entry * (1.0 - (MAX_STOP_LOSS_PCT / 100.0))), 2)
+
+    # Guarantee TP2 is strictly above entry before deriving TP1
     if tp2 <= entry:
         tp2 = round(entry * (1.0 + (MIN_TARGET_GAIN_PCT / 100.0)), 2)
+
+    # Derive TP1 after TP2 is finalized so fallback resets never leave TP1 stranded at entry
+    if signal_type == "DEEP_PULLBACK_RECLAIM":
+        raw_tp1 = min(max(avg_price, entry * 1.025), entry + 0.65 * (tp2 - entry))
+        tp1 = adjust_for_whole_dollar(raw_tp1, entry)
+    else:
+        tp1 = round(entry + tp1_ratio * (tp2 - entry), 2)
+
+    # Ensure strict ordering: entry < tp1 < tp2
+    if tp1 <= entry or tp1 >= tp2:
+        tp1 = round(entry + 0.50 * (tp2 - entry), 2)
 
     est_gain_tp2_pct = round(((tp2 - entry) / entry) * 100.0, 2) if entry > 0 else 0.0
     est_gain_tp1_pct = round(((tp1 - entry) / entry) * 100.0, 2) if entry > 0 else 0.0
@@ -368,7 +368,6 @@ def calculate_trade_levels(
     reward_per_share = max(0.0, tp2 - entry)
     rr_ratio = round(reward_per_share / risk_per_share, 2)
 
-    # Hard risk/reward validation gate controlled by the global toggle
     if ENFORCE_BRACKET_CONSTRAINTS:
         min_sl_price = round(entry * (1.0 - (MAX_STOP_LOSS_PCT / 100.0)), 2)
         if sl < min_sl_price:
@@ -392,31 +391,74 @@ def calculate_trade_levels(
 
 def score_morning_setup(target: dict) -> tuple[float, str]:
     score = 0.0
-    score += min(target.get("adr_pct", 0.0), 12.0) * 2.5
-    rvol = target.get("relative_volume") or 1.0
+
+    raw_rvol = target.get("relative_volume")
+    rvol = float(raw_rvol) if (raw_rvol is not None and raw_rvol > 0) else 0.0
+    live_change = float(target.get("live_change") or 0.0)
+    gap_pct = float(target.get("gap_pct") or 0.0)
+
+    # 1. Volatility Score (0 to 24 pts) — adopts realized catalyst expansion on Episodic Pivots
+    base_adr = float(target.get("adr_pct") or 0.0)
+    is_episodic_pivot = (live_change >= EPISODIC_PIVOT_GAIN and rvol >= EPISODIC_PIVOT_RVOL)
+    eff_adr = max(base_adr, abs(live_change) * 0.65) if is_episodic_pivot else base_adr
+    score += min(eff_adr, 12.0) * 2.0
+
+    # 2. Relative Volume Score (0 to 25 pts) — only awards points when RVOL is actually present
     score += min(rvol, 10.0) * 2.5
 
+    # 3. 7-Day Momentum Trend (0 to 15 pts)
     trend_7d = target.get("trend_7d", "Neutral")
     if trend_7d == "Bullish":
-        score += 20.0
+        score += 15.0
     elif trend_7d == "Neutral":
-        score += 10.0
+        score += 7.5
 
+    # 4. Daily Moving Average Alignment (0 to 22 pts)
     alignment = target.get("alignment_state", "MIXED")
     if alignment == "FULL_BULLISH":
-        score += 25.0
+        score += 22.0
     elif alignment == "COMPRESSION":
-        score += 20.0
+        score += 18.0
     elif target.get("macro_uptrend", False):
-        score += 10.0
+        score += 8.0
 
-    c_price = target.get("regularMarketPrice", 0)
-    ma_5 = target.get("ma_5", 0)
+    # 5. Intraday Range Location (CLV) & Multi-Day Stair-Step Bonus (0 to 14 pts)
+    c_price = float(target.get("regularMarketPrice") or 0.0)
+    day_high = float(target.get("day_high") or 0.0)
+    day_low = float(target.get("day_low") or 0.0)
+    day_spread = day_high - day_low
+
+    clv = ((c_price - day_low) / day_spread) if (day_spread > 0 and c_price > 0) else 0.5
+    if day_spread > 0 and live_change > 0:
+        # Reward holding the upper half of today's range (up to +9.0 pts at HOD)
+        score += max(0.0, (clv - 0.25) / 0.75) * 9.0
+
+    # Multi-day stair-step bonus (e.g., STAK closing green/bullish yesterday and pushing today)
+    if (target.get("prev_day_color") == "GREEN" and
+        target.get("prev_day_candle") == "BULLISH" and
+        live_change > 0):
+        score += 5.0
+
+    # --- PENALTIES ---
+    # A. Over-extension from 5-day MA
+    ma_5 = float(target.get("ma_5") or 0.0)
     if ma_5 > 0 and ((c_price - ma_5) / ma_5 * 100.0) >= 35.0:
         score -= 15.0
-    if target.get("daily_rsi", 50.0) > 85.0:
+
+    # B. Extreme daily RSI exhaustion
+    if float(target.get("daily_rsi") or 50.0) > 85.0:
         score -= 15.0
-    if abs(target.get("gap_pct", 0.0)) > 15.0:
+
+    # C. Directional & Volume-Qualified Gap Penalty
+    if gap_pct < -10.0:
+        score -= 12.0  # Gap-down breakdown creates heavy overhead supply
+    elif gap_pct > 15.0 and rvol < 2.0:
+        score -= 10.0  # Low-volume gap-up prone to morning fade
+    elif gap_pct > 45.0:
+        score -= 8.0   # Extreme overnight gap prone to immediate profit-taking
+
+    # D. Intraday Fade Penalty (gapped/spiked but giving back >70% of range)
+    if day_spread > 0 and live_change > 2.0 and clv < 0.30:
         score -= 8.0
 
     final_score = max(0.0, min(100.0, round(score, 1)))
@@ -441,37 +483,102 @@ def score_intraday_setup(
     intraday_clv_pct: float,
     target_vs_adr_pct: float,
     extension_pct: float,
-    vwap_20d_dist_pct: float
+    vwap_20d_dist_pct: float,
+    vwap_distance: float | None = None
 ) -> tuple[float, str]:
     score = 0.0
-    score += min(max(order_flow_delta_pct, 0.0), 30.0) * 0.6
-    score += min(metrics.get("adr_pct", 0.0), 12.0) * 1.0
 
-    rvol_val = live_rvol if (live_rvol and live_rvol > 0) else (metrics.get("relative_volume") or 1.0)
+    p_change = float(metrics.get("percent_change") or 0.0)
+    rvol_val = float(live_rvol) if (live_rvol and live_rvol > 0) else 0.0
+    reclaim_streak = int(metrics.get("reclaim_streak") or 0)
+    cum_vol = float(metrics.get("cumulative_volume") or 0.0)
+    c_price = float(metrics.get("current_price") or 0.0)
+    hod_price = float(metrics.get("high_of_day_price") or 0.0)
+    low_price = float(metrics.get("session_low_price") or 0.0)
+
+    # Derive intraday VWAP distance if not explicitly passed
+    if vwap_distance is None:
+        if cum_vol > 0 and c_price > 0 and metrics.get("total_dollar_traded", 0) > 0:
+            avg_px = metrics["total_dollar_traded"] / cum_vol
+            vwap_distance = ((c_price - avg_px) / avg_px) * 100.0
+        else:
+            vwap_distance = 0.0
+
+    # 1. Order Flow Delta & Tape Momentum (0 to 18 pts, with selling penalty)
+    if order_flow_delta_pct > 0.0:
+        score += min(order_flow_delta_pct, 30.0) * 0.6
+    elif order_flow_delta_pct == 0.0 and reclaim_streak >= 2:
+        # Credit confirmed multi-minute price bounce when 60s single-venue tick volume < 500
+        score += 6.0
+
+    # 2. Effective Volatility Canvas (0 to 12 pts) — expands on Episodic Pivots
+    base_adr = float(metrics.get("adr_pct") or 0.0)
+    atr_pct = float(metrics.get("atr_pct") or 0.0)
+    day_range_pct = ((hod_price - low_price) / low_price * 100.0) if low_price > 0 else 0.0
+    is_episodic_pivot = (p_change >= EPISODIC_PIVOT_GAIN and rvol_val >= EPISODIC_PIVOT_RVOL)
+
+    eff_adr = max(base_adr, atr_pct, day_range_pct if is_episodic_pivot else 0.0)
+    score += min(eff_adr, 12.0) * 1.0
+
+    # 3. Live Relative Volume (0 to 20 pts)
     score += min(rvol_val, 10.0) * 2.0
-    # Clean 0% to 100% intraday position mapping to [0, 15] points
-    score += (max(0.0, min(100.0, intraday_clv_pct)) / 100.0) * 15.0
 
+    # 4. Intraday Structure: VWAP Control (8) + Range Location (6) + Bounce Streak (4) = 18 pts
+    if vwap_distance >= 0.0:
+        score += 8.0   # Buyers control session above VWAP
+    elif vwap_distance >= -1.0:
+        score += 6.0   # Healthy VWAP support test / reclaim zone (Gates 1 & 2)
+    elif vwap_distance >= -4.0:
+        score += 3.0   # Deep pullback mean-reversion zone (Gate 3)
+
+    score += (max(0.0, min(100.0, intraday_clv_pct)) / 100.0) * 6.0
+    score += min(reclaim_streak, 2) * 2.0
+
+    # 5. Multi-Day Trend & Moving Average Alignment (0 to 32 pts)
     trend_7d = metrics.get("trend_7d", "Neutral")
     if trend_7d == "Bullish":
-        score += 15.0
+        score += 14.0
     elif trend_7d == "Neutral":
-        score += 7.5
+        score += 7.0
 
     alignment = metrics.get("alignment_state", "MIXED")
     if alignment in ("FULL_BULLISH", "COMPRESSION"):
-        score += 20.0
+        score += 18.0
     elif metrics.get("macro_uptrend", False):
-        score += 10.0
+        score += 8.0
 
-    if target_vs_adr_pct > 180.0:
+    # --- PENALTIES ---
+    # A. Active net selling on the tape
+    if order_flow_delta_pct <= -15.0:
+        score -= min(10.0, abs(order_flow_delta_pct) * 0.25)
+
+    # B. Catalyst-calibrated ADR feasibility check
+    eff_target_vs_adr = (
+        target_vs_adr_pct * (base_adr / eff_adr)
+        if (is_episodic_pivot and eff_adr > base_adr and base_adr > 0)
+        else target_vs_adr_pct
+    )
+    if eff_target_vs_adr > 180.0:
         score -= 12.0
+
+    # C. Over-extension & daily RSI exhaustion
     if vwap_20d_dist_pct > 40.0 or extension_pct >= 35.0:
         score -= 15.0
-    if metrics.get("daily_rsi", 50.0) > 85.0:
+    if float(metrics.get("daily_rsi") or 50.0) > 85.0:
         score -= 15.0
-    if abs(metrics.get("gap_pct", 0.0)) > 15.0:
-        score -= 8.0
+
+    # D. Directional gap penalty
+    gap_pct = float(metrics.get("gap_pct") or 0.0)
+    if gap_pct < -10.0:
+        score -= 12.0  # Gap-down overhead supply trap
+    elif gap_pct > 15.0 and rvol_val < 2.0:
+        score -= 10.0  # Low-volume gap-up prone to fade
+    elif gap_pct > 45.0:
+        score -= 8.0   # Extreme gap exhaustion
+
+    # E. Red intraday session penalty
+    if p_change <= -3.0:
+        score -= 10.0
 
     final_score = max(0.0, min(100.0, round(score, 1)))
     if final_score >= 75.0:
