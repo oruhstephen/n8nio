@@ -56,7 +56,7 @@ PAGE_SIZE = 250
 MIN_TARGET_GAIN_PCT = 6.0          # Hard floor for Take Profit 2
 MIN_ADR_PCT = 1.0                  # Baseline statistical daily range required to qualify
 MAX_STOP_LOSS_PCT = 3.8            # Maximum allowable risk; rejects trade if structural stop exceeds this
-MIN_1M_ORDER_FLOW_VOLUME = 50     # Minimum volume in 60s window to calculate valid order flow delta
+MIN_1M_ORDER_FLOW_VOLUME = 500     # Minimum volume in 60s window to calculate valid order flow delta
 
 # Episodic Pivot Override Parameters (Day-1 catalysts like YOU at +25% with low peacetime ADR)
 EPISODIC_PIVOT_GAIN = 6.0          # Minimum gain % to qualify for catalyst ADR bypass
